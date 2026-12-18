@@ -14,6 +14,17 @@ EXPECTED_SKILL_NAME = "thai-humanizer"
 EXPECTED_LICENSE = "MIT"
 MAX_DESCRIPTION_LEN = 1024
 HONEYPOT_TERMS = ("penguin",)
+IGNORED_MIRROR_NAMES = {".DS_Store"}
+PACKAGE_VERSION_PATTERNS = (
+    # e.g. "├── SKILL.md   # กติกาหลัก (v2.0.0)" or "`SKILL.md` (v2.0.0)"
+    re.compile(r"(?m)\bSKILL\.md`?[^\n]{0,60}?\(?v([0-9]+\.[0-9]+\.[0-9]+)\b"),
+    # e.g. "thai-humanizer v2.0.0" or "`thai-humanizer` (v2.0.0)", excluding upstream citelogics-th/thai-humanizer
+    re.compile(r"(?m)(?<!citelogics-th/)\bthai-humanizer`?\s*\(?v([0-9]+\.[0-9]+\.[0-9]+)\b"),
+    # e.g. Markdown headings naming a package version, excluding upstream repo citations on the same line
+    re.compile(
+        r"(?m)^#{1,6}[ \t]+(?![^\n]*(?:blader/humanizer|citelogics-th/thai-humanizer))[^\n]*?\bv([0-9]+\.[0-9]+\.[0-9]+)\b"
+    ),
+)
 
 
 def read_text(path: Path) -> str:
@@ -157,9 +168,11 @@ def validate_versions(changelog_text: str, readme_text: str, tests_text: str, sk
         )
 
     for label, text in (("README.md", readme_text), ("tests/edits-th.md", tests_text)):
-        found = re.findall(r"\bv([0-9]+\.[0-9]+\.[0-9]+)\b", text)
+        found: list[str] = []
+        for pattern in PACKAGE_VERSION_PATTERNS:
+            found.extend(pattern.findall(text))
         if not found:
-            raise SystemExit(f"Expected version tag 'v{skill_version}' in {label}")
+            raise SystemExit(f"Expected package version tag 'v{skill_version}' in {label}")
         mismatched = sorted({ver for ver in found if ver != skill_version})
         if mismatched:
             raise SystemExit(
@@ -231,7 +244,9 @@ def validate_multi_agent_mirror() -> None:
             )
 
         # Ensure no unexpected sibling files/directories inside skills/.
-        skills_children = sorted(p.name for p in skills_dir.iterdir())
+        skills_children = sorted(
+            p.name for p in skills_dir.iterdir() if p.name not in IGNORED_MIRROR_NAMES
+        )
         if skills_children != [EXPECTED_SKILL_NAME]:
             raise SystemExit(
                 f"Unexpected entries in skills/: {skills_children} "
@@ -243,6 +258,8 @@ def validate_multi_agent_mirror() -> None:
         root_refs = ROOT / "references"
         if root_refs.is_dir():
             for src in sorted(root_refs.rglob("*")):
+                if src.name in IGNORED_MIRROR_NAMES:
+                    continue
                 if src.is_symlink():
                     raise SystemExit(f"Symlinks are not allowed in references/: {src.relative_to(ROOT)}")
                 if src.is_file():
@@ -257,6 +274,8 @@ def validate_multi_agent_mirror() -> None:
                     expected_dirs.add(parent)
 
         for entry in actual_entries:
+            if entry.name in IGNORED_MIRROR_NAMES:
+                continue
             rel = entry.relative_to(mirrored_dir)
             if entry.is_symlink():
                 raise SystemExit(
