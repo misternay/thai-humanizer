@@ -1,0 +1,4 @@
+* text=auto eol=lf
+
+# GitHub CLI reads the Git tree. ZIP installs need only the root skill.
+/skills export-ignore
