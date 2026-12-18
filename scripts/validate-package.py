@@ -5,18 +5,20 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_SKILL_NAME = "thai-humanizer"
 EXPECTED_LICENSE = "MIT"
-HONEYPOT_TERMS = ("penguin", "ainopenguin")
+MAX_DESCRIPTION_LEN = 1024
+HONEYPOT_TERMS = ("penguin",)
 
 
 def read_text(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except OSError as exc:
         raise SystemExit(f"Cannot read {path.relative_to(ROOT)}: {exc}") from exc
 
@@ -36,9 +38,43 @@ def parse_numbered_patterns(matches: list[tuple[str, str]], where: str) -> dict[
 
 
 def strip_code_spans_and_blocks(markdown: str) -> str:
-    # Remove fenced code blocks (``` or ~~~) and inline code (`...`) before scanning links.
+    # Remove fenced code blocks (``` or ~~~) and inline code (`...`) before scanning links/headings.
     without_fences = re.sub(r"(?ms)^(`{3,}|~{3,})[^\n]*\n.*?^\1[ \t]*$", "", markdown)
     return re.sub(r"`[^`\n]+`", "", without_fences)
+
+
+def github_heading_slug(raw_heading: str) -> str:
+    # Strip inline Markdown syntax while preserving link text and code text.
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", raw_heading)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = text.replace("`", "").replace("*", "").replace("~", "")
+    text = text.strip().lower()
+
+    out: list[str] = []
+    for ch in text:
+        if ch == " ":
+            out.append("-")
+        elif ch in ("-", "_"):
+            out.append(ch)
+        else:
+            cat = unicodedata.category(ch)
+            if cat[0] in ("L", "M", "N"):
+                out.append(ch)
+    return "".join(out)
+
+
+def extract_heading_anchors(markdown: str) -> set[str]:
+    cleaned = re.sub(r"(?ms)^(`{3,}|~{3,})[^\n]*\n.*?^\1[ \t]*$", "", markdown)
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    for match in re.finditer(r"(?m)^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", cleaned):
+        base = github_heading_slug(match.group(1))
+        if not base:
+            continue
+        seen = counts.get(base, 0)
+        counts[base] = seen + 1
+        anchors.add(base if seen == 0 else f"{base}-{seen}")
+    return anchors
 
 
 def validate_frontmatter(skill_text: str) -> str:
@@ -63,7 +99,9 @@ def validate_frontmatter(skill_text: str) -> str:
         )
 
     block_desc = re.search(r"(?m)^description:\s*[|>]-?\n((?:[ \t]+.*\n)+)", yaml_block + "\n")
-    inline_desc = re.search(r'(?m)^description:\s*(?![|>]-?\s*$)["\']?(.+?)["\']?\s*$', yaml_block)
+    inline_desc = re.search(
+        r'(?m)^description:\s*(?![|>]-?\s*$)["\']?(.+?)["\']?\s*$', yaml_block
+    )
     if block_desc:
         description = " ".join(block_desc.group(1).split())
     elif inline_desc:
@@ -73,6 +111,11 @@ def validate_frontmatter(skill_text: str) -> str:
 
     if not description:
         raise SystemExit("SKILL.md frontmatter 'description' must not be empty")
+    if len(description) > MAX_DESCRIPTION_LEN:
+        raise SystemExit(
+            f"SKILL.md frontmatter 'description' exceeds {MAX_DESCRIPTION_LEN} chars "
+            f"(got {len(description)})"
+        )
     if "wikipedia" in description.lower():
         raise SystemExit(
             "Drop Wikipedia reference from SKILL.md frontmatter description "
@@ -93,14 +136,17 @@ def validate_frontmatter(skill_text: str) -> str:
         "SKILL.md frontmatter must define a 'metadata' block",
     ).group(1)
     skill_version = require_match(
-        re.search(r'(?m)^[ \t]+version:\s*["\']?([0-9]+\.[0-9]+\.[0-9]+)["\']?\s*$', metadata_block),
+        re.search(
+            r'(?m)^[ \t]+version:\s*["\']?([0-9]+\.[0-9]+\.[0-9]+)["\']?\s*$',
+            metadata_block,
+        ),
         "SKILL.md frontmatter must define metadata.version as semver (X.Y.Z)",
     ).group(1)
 
     return skill_version
 
 
-def validate_changelog_version(changelog_text: str, skill_version: str) -> None:
+def validate_versions(changelog_text: str, readme_text: str, tests_text: str, skill_version: str) -> None:
     changelog_version = require_match(
         re.search(r"(?m)^## ([0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)", changelog_text),
         "CHANGELOG.md must start with a '## X.Y.Z' version heading",
@@ -110,8 +156,18 @@ def validate_changelog_version(changelog_text: str, skill_version: str) -> None:
             f"Version mismatch: SKILL.md has {skill_version}, CHANGELOG.md latest is {changelog_version}"
         )
 
+    for label, text in (("README.md", readme_text), ("tests/edits-th.md", tests_text)):
+        found = re.findall(r"\bv([0-9]+\.[0-9]+\.[0-9]+)\b", text)
+        if not found:
+            raise SystemExit(f"Expected version tag 'v{skill_version}' in {label}")
+        mismatched = sorted({ver for ver in found if ver != skill_version})
+        if mismatched:
+            raise SystemExit(
+                f"Version mismatch in {label}: found {mismatched}, expected {skill_version}"
+            )
 
-def validate_patterns(skill_text: str, readme_text: str) -> int:
+
+def validate_patterns(skill_text: str, readme_text: str, markdown_files: list[Path]) -> int:
     skill_patterns = parse_numbered_patterns(
         re.findall(r"(?m)^### ([0-9]+)\. (.+)$", skill_text),
         "SKILL.md",
@@ -144,22 +200,15 @@ def validate_patterns(skill_text: str, readme_text: str) -> int:
     if expected_heading not in readme_text:
         raise SystemExit(f"README.md must include the section heading '{expected_heading}'")
 
-    # Check §N cross-references in SKILL.md and supporting docs.
-    for rel_path in (
-        Path("SKILL.md"),
-        Path("references/banned-words-th.md"),
-        Path("references/examples-th.md"),
-        Path("tests/edits-th.md"),
-    ):
-        target = ROOT / rel_path
-        if target.is_file():
-            refs = sorted({int(n) for n in re.findall(r"§([0-9]+)", read_text(target))})
-            invalid_refs = [n for n in refs if not 1 <= n <= pattern_count]
-            if invalid_refs:
-                raise SystemExit(
-                    f"Invalid pattern references in {rel_path}: {invalid_refs} "
-                    f"(expected 1..{pattern_count})"
-                )
+    # Check §N cross-references across SKILL.md, README.md, CHANGELOG.md, references/, and tests/.
+    for md_file in markdown_files:
+        refs = sorted({int(n) for n in re.findall(r"§([0-9]+)", read_text(md_file))})
+        invalid_refs = [n for n in refs if not 1 <= n <= pattern_count]
+        if invalid_refs:
+            raise SystemExit(
+                f"Invalid pattern references in {md_file.relative_to(ROOT)}: {invalid_refs} "
+                f"(expected 1..{pattern_count})"
+            )
 
     return pattern_count
 
@@ -169,42 +218,73 @@ def validate_multi_agent_mirror() -> None:
     if not root_skill.is_file() or root_skill.is_symlink():
         raise SystemExit("Root SKILL.md must be a regular file, not a symlink")
 
-    mirrored_dir = ROOT / "skills" / EXPECTED_SKILL_NAME
+    skills_dir = ROOT / "skills"
+    mirrored_dir = skills_dir / EXPECTED_SKILL_NAME
     mirrored_skill = mirrored_dir / "SKILL.md"
     expected_skills = {root_skill}
 
-    if (ROOT / ".git").exists() or (ROOT / "skills").exists():
+    if (ROOT / ".git").exists() or skills_dir.exists():
         expected_skills.add(mirrored_skill)
-        if not mirrored_skill.is_file() or mirrored_skill.is_symlink():
+        if not mirrored_dir.is_dir() or mirrored_dir.is_symlink():
             raise SystemExit(
-                f"{mirrored_skill.relative_to(ROOT)} must exist as a regular file (not a symlink)"
-            )
-        if mirrored_skill.read_bytes() != root_skill.read_bytes():
-            raise SystemExit(
-                f"Sync mismatch: {mirrored_skill.relative_to(ROOT)} differs from SKILL.md"
+                f"{mirrored_dir.relative_to(ROOT)} must exist as a regular directory"
             )
 
+        # Ensure no unexpected sibling files/directories inside skills/.
+        skills_children = sorted(p.name for p in skills_dir.iterdir())
+        if skills_children != [EXPECTED_SKILL_NAME]:
+            raise SystemExit(
+                f"Unexpected entries in skills/: {skills_children} "
+                f"(expected only ['{EXPECTED_SKILL_NAME}'])"
+            )
+
+        # Build exact expected relative file map: {rel_in_mirror: source_path}.
+        expected_files: dict[Path, Path] = {Path("SKILL.md"): root_skill}
         root_refs = ROOT / "references"
-        mirrored_refs = mirrored_dir / "references"
         if root_refs.is_dir():
-            expected_ref_names = sorted(p.name for p in root_refs.iterdir() if p.is_file())
-            if not mirrored_refs.is_dir():
+            for src in sorted(root_refs.rglob("*")):
+                if src.is_symlink():
+                    raise SystemExit(f"Symlinks are not allowed in references/: {src.relative_to(ROOT)}")
+                if src.is_file():
+                    expected_files[Path("references") / src.relative_to(root_refs)] = src
+
+        actual_entries = sorted(mirrored_dir.rglob("*"))
+        actual_files: set[Path] = set()
+        expected_dirs: set[Path] = set()
+        for rel_file in expected_files:
+            for parent in rel_file.parents:
+                if parent != Path("."):
+                    expected_dirs.add(parent)
+
+        for entry in actual_entries:
+            rel = entry.relative_to(mirrored_dir)
+            if entry.is_symlink():
                 raise SystemExit(
-                    f"Missing mirrored references directory: {mirrored_refs.relative_to(ROOT)}"
+                    f"Symlink not allowed in mirrored package: {entry.relative_to(ROOT)}"
                 )
-            actual_ref_names = sorted(p.name for p in mirrored_refs.iterdir() if p.is_file())
-            if actual_ref_names != expected_ref_names:
-                raise SystemExit(
-                    f"Mirrored references file list mismatch: expected {expected_ref_names}, "
-                    f"got {actual_ref_names}"
-                )
-            for name in expected_ref_names:
-                src = root_refs / name
-                dst = mirrored_refs / name
-                if dst.is_symlink() or dst.read_bytes() != src.read_bytes():
+            if entry.is_dir():
+                if rel not in expected_dirs:
                     raise SystemExit(
-                        f"Sync mismatch: {dst.relative_to(ROOT)} differs from {src.relative_to(ROOT)}"
+                        f"Unexpected directory in mirrored package: {entry.relative_to(ROOT)}"
                     )
+            elif entry.is_file():
+                actual_files.add(rel)
+
+        expected_file_set = set(expected_files)
+        if actual_files != expected_file_set:
+            extra = sorted(str(p) for p in actual_files - expected_file_set)
+            missing = sorted(str(p) for p in expected_file_set - actual_files)
+            raise SystemExit(
+                f"Mirrored package file mismatch in {mirrored_dir.relative_to(ROOT)} "
+                f"(extra={extra}, missing={missing})"
+            )
+
+        for rel_file, src in sorted(expected_files.items()):
+            dst = mirrored_dir / rel_file
+            if dst.read_bytes() != src.read_bytes():
+                raise SystemExit(
+                    f"Sync mismatch: {dst.relative_to(ROOT)} differs from {src.relative_to(ROOT)}"
+                )
 
     found_skills = {p for p in ROOT.rglob("SKILL.md") if ".git" not in p.parts}
     if found_skills != expected_skills:
@@ -215,29 +295,57 @@ def validate_multi_agent_mirror() -> None:
         )
 
 
-def validate_relative_markdown_links(markdown_files: list[Path]) -> None:
+def validate_markdown_links(markdown_files: list[Path]) -> None:
     link_pattern = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+    anchors_cache: dict[Path, set[str]] = {
+        md_file.resolve(): extract_heading_anchors(read_text(md_file))
+        for md_file in markdown_files
+    }
     broken: list[str] = []
 
     for md_file in markdown_files:
         cleaned = strip_code_spans_and_blocks(read_text(md_file))
         for raw_target in link_pattern.findall(cleaned):
             target = raw_target.strip("<>")
-            if (
-                not target
-                or target.startswith("#")
-                or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target)
-            ):
+            if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
                 continue
-            path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
-            if not path_part:
-                continue
-            resolved = (md_file.parent / path_part).resolve()
-            if not resolved.exists():
-                broken.append(f"{md_file.relative_to(ROOT)} -> {target}")
+
+            if "#" in target:
+                path_raw, fragment_raw = target.split("#", 1)
+            else:
+                path_raw, fragment_raw = target, ""
+
+            path_part = unquote(path_raw.split("?", 1)[0])
+            fragment = unquote(fragment_raw).strip().lower()
+
+            if path_part:
+                resolved = (md_file.parent / path_part).resolve()
+                if not resolved.is_relative_to(ROOT):
+                    broken.append(
+                        f"{md_file.relative_to(ROOT)} -> {target} (escapes repository root)"
+                    )
+                    continue
+                if not resolved.exists():
+                    broken.append(f"{md_file.relative_to(ROOT)} -> {target} (missing target)")
+                    continue
+                target_md = resolved
+            else:
+                target_md = md_file.resolve()
+
+            if fragment:
+                if target_md.suffix.lower() == ".md":
+                    target_anchors = anchors_cache.get(target_md)
+                    if target_anchors is None:
+                        target_anchors = extract_heading_anchors(read_text(target_md))
+                        anchors_cache[target_md] = target_anchors
+                    if fragment not in target_anchors:
+                        broken.append(
+                            f"{md_file.relative_to(ROOT)} -> {target} "
+                            f"(missing anchor '#{fragment}')"
+                        )
 
     if broken:
-        raise SystemExit("Broken relative Markdown links:\n  - " + "\n  - ".join(broken))
+        raise SystemExit("Broken Markdown links:\n  - " + "\n  - ".join(broken))
 
 
 def validate_no_honeypots(markdown_files: list[Path]) -> None:
@@ -255,16 +363,17 @@ def main() -> int:
     skill_text = read_text(ROOT / "SKILL.md")
     readme_text = read_text(ROOT / "README.md")
     changelog_text = read_text(ROOT / "CHANGELOG.md")
-
-    skill_version = validate_frontmatter(skill_text)
-    validate_changelog_version(changelog_text, skill_version)
-    pattern_count = validate_patterns(skill_text, readme_text)
-    validate_multi_agent_mirror()
+    tests_text = read_text(ROOT / "tests" / "edits-th.md")
 
     markdown_files = sorted(
         p for p in ROOT.rglob("*.md") if ".git" not in p.parts and p.is_file()
     )
-    validate_relative_markdown_links(markdown_files)
+
+    skill_version = validate_frontmatter(skill_text)
+    validate_versions(changelog_text, readme_text, tests_text, skill_version)
+    pattern_count = validate_patterns(skill_text, readme_text, markdown_files)
+    validate_multi_agent_mirror()
+    validate_markdown_links(markdown_files)
     validate_no_honeypots(markdown_files)
 
     print(
